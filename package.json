@@ -22,7 +22,7 @@
     "@modelcontextprotocol/sdk": "1.29.0",
     "@vscode/ripgrep": "1.18.0",
     "express": "5.2.1",
-    "express-rate-limit": "8.5.2",
+    "express-rate-limit": "8.6.1",
     "graphology": "0.26.0",
     "graphology-communities-louvain": "2.0.2",
     "gray-matter": "4.0.3",
