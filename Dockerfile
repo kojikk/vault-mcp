@@ -2,7 +2,7 @@
 
 # --- build stage ---------------------------------------------------------------
 # Base image pinned by digest (lesson H-4): node:22-bookworm-slim.
-FROM node@sha256:7af03b14a13c8cdd38e45058fd957bf00a72bbe17feac43b1c15a689c029c732 AS build
+FROM node@sha256:bde0dae02f2b12d2bce5ee72b2432f0e511767b7b2dc4dd3b064df11ae422fee AS build
 WORKDIR /app
 
 # Install with the lockfile and DO NOT run lifecycle scripts (lesson C-1: no postinstall,
@@ -19,7 +19,7 @@ RUN npx tsc -p tsconfig.json
 RUN npm prune --omit=dev --ignore-scripts
 
 # --- runtime stage -------------------------------------------------------------
-FROM node@sha256:7af03b14a13c8cdd38e45058fd957bf00a72bbe17feac43b1c15a689c029c732 AS runtime
+FROM node@sha256:bde0dae02f2b12d2bce5ee72b2432f0e511767b7b2dc4dd3b064df11ae422fee AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 
