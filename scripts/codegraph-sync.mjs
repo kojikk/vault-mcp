@@ -298,13 +298,28 @@ function resolveLocalImport(fromAbs, spec, repo, moduleIds) {
 // (from `contains`) and module→module imports (collapsed from resolved imports).
 
 // codegraph node.kind → our CodeKind; anything not here is dropped as a node.
-const CG_KEEP_KIND = { file: "module", class: "class", function: "function", method: "method" };
+// component/route carry the architecture of Svelte/SvelteKit repos (a page is a route
+// node, a widget is a component node), and interfaces/type aliases are the contracts a
+// TS codebase is built around — all worth keeping. constant/property/variable/import
+// stay dropped: they inflate the namespace without aiding orientation.
+const CG_KEEP_KIND = {
+  file: "module",
+  class: "class",
+  interface: "class",
+  type_alias: "class",
+  enum: "class",
+  function: "function",
+  component: "function",
+  route: "function",
+  method: "method",
+};
 // codegraph edge.kind → our relation verb (symbol-level unless noted).
 const CG_REL = {
   contains: "defines",
   calls: "calls",
   instantiates: "instantiates",
   extends: "extends",
+  implements: "extends",
   decorates: "decorates",
   references: "references",
 };
