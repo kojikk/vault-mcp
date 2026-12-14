@@ -9,7 +9,16 @@ import { matchNodes, normalizeLabel } from "../core/graph/match.js";
 import { bfsSubgraph, shortestPath } from "../core/graph/traverse.js";
 import { renderSubgraph, renderPath, renderNeighbors, nodeRef, sanitize } from "../core/graph/render.js";
 import { detectCommunities, godNodes } from "../core/graph/communities.js";
-import { SemanticEdgeSchema, appendSemantic, EDGES_FILE } from "../core/graph/store.js";
+import {
+  SemanticEdgeSchema,
+  appendSemantic,
+  EDGES_FILE,
+  CodeNodeSchema,
+  CodeEdgeSchema,
+  writeCodeSnapshot,
+  CodeUploadStaging,
+} from "../core/graph/store.js";
+import { CoreError } from "../core/errors.js";
 import type { GraphIndex } from "../core/graph/assemble.js";
 import { parseCodeRef } from "../core/graph/assemble.js";
 import type { Graph } from "../core/graph/types.js";
@@ -74,7 +83,12 @@ function resolveNodeArg(graph: Graph, ref: string, code = false): string | null 
   return hits[0]?.node.id ?? null;
 }
 
-export function registerGraphTools(server: McpServer, ctx: ToolContext, ledger: IdempotencyLedger): void {
+export function registerGraphTools(
+  server: McpServer,
+  ctx: ToolContext,
+  ledger: IdempotencyLedger,
+  staging: CodeUploadStaging = new CodeUploadStaging(),
+): void {
   const { graph: index, log } = ctx;
   const readOnly = { readOnlyHint: true, idempotentHint: true, openWorldHint: false } as const;
 
@@ -406,6 +420,122 @@ export function registerGraphTools(server: McpServer, ctx: ToolContext, ledger: 
         return textResult(result);
       } catch (err) {
         return mapError(err, log, "graph_upsert");
+      }
+    },
+  );
+
+  server.registerTool(
+    "graph_code_sync",
+    {
+      title: "Sync a project's code-graph snapshot",
+      description:
+        "Replace an isolated code:<project> snapshot (_system/graph/code/<project>.jsonl) via MCP without touching KB notes. " +
+        "Supports single-shot mode:'replace' for small graphs and chunked mode:'begin' → 'append' → 'commit' for large graphs.",
+      inputSchema: {
+        project: z.string().min(1).max(80).describe("Project slug matching [a-z0-9][a-z0-9-]*."),
+        mode: z.enum(["replace", "begin", "append", "commit"]).default("replace"),
+        upload_id: z.string().min(1).max(80).optional().describe("Staging session id (required for append/commit; returned by begin)."),
+        meta: z
+          .object({
+            repo: z.string().max(300).optional(),
+            commit: z.string().max(80).optional(),
+            scanned: z.string().max(40).optional(),
+            generator: z.string().max(120).optional(),
+          })
+          .optional()
+          .describe("Snapshot metadata (used in replace and begin)."),
+        nodes: z.array(CodeNodeSchema.omit({ t: true })).optional().describe("Code nodes to write or append."),
+        edges: z.array(CodeEdgeSchema.omit({ t: true })).optional().describe("Code edges to write or append."),
+        idempotency_key: z.string().min(1).max(200).optional().describe("Optional client operation id for replace/commit."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const nodes = args.nodes ?? [];
+        const edges = args.edges ?? [];
+        const meta = args.meta ?? {};
+
+        if (args.mode === "replace") {
+          const payload = { project: args.project, meta, nodes, edges };
+          const summary = await ledger.run("graph_code_sync", args.idempotency_key, { mode: "replace", ...payload }, async () => {
+            const msg = await writeCodeSnapshot(ctx.core, payload);
+            index.invalidate();
+            return msg;
+          });
+          return {
+            content: [{ type: "text", text: summary }],
+            structuredContent: {
+              project: args.project,
+              mode: "replace",
+              nodes: nodes.length,
+              edges: edges.length,
+              ...(meta.commit ? { commit: meta.commit } : {}),
+            },
+          };
+        }
+
+        if (args.mode === "begin") {
+          const uploadId = staging.begin(args.project, meta, nodes, edges);
+          return {
+            content: [{ type: "text", text: `upload_id: ${uploadId} (project ${args.project}, staged ${nodes.length} nodes, ${edges.length} edges)` }],
+            structuredContent: {
+              upload_id: uploadId,
+              project: args.project,
+              mode: "begin",
+              nodes: nodes.length,
+              edges: edges.length,
+            },
+          };
+        }
+
+        if (args.mode === "append") {
+          if (!args.upload_id) {
+            throw new CoreError("INVALID_NAME", "upload_id is required for mode 'append'");
+          }
+          const stats = staging.append(args.upload_id, args.project, nodes, edges);
+          return {
+            content: [{ type: "text", text: `appended to ${args.upload_id}: ${stats.nodes} nodes, ${stats.edges} edges (${stats.bytes} bytes)` }],
+            structuredContent: {
+              upload_id: args.upload_id,
+              project: args.project,
+              mode: "append",
+              ...stats,
+            },
+          };
+        }
+
+        // mode === "commit"
+        if (!args.upload_id) {
+          throw new CoreError("INVALID_NAME", "upload_id is required for mode 'commit'");
+        }
+        const uploadId = args.upload_id;
+        let committedCounts = { nodes: 0, edges: 0, commit: undefined as string | undefined };
+        const summary = await ledger.run(
+          "graph_code_sync",
+          args.idempotency_key,
+          { mode: "commit", project: args.project, upload_id: uploadId },
+          async () => {
+            const payload = staging.take(uploadId, args.project);
+            committedCounts = { nodes: payload.nodes.length, edges: payload.edges.length, commit: payload.meta.commit };
+            const msg = await writeCodeSnapshot(ctx.core, payload);
+            index.invalidate();
+            return msg;
+          },
+        );
+        return {
+          content: [{ type: "text", text: summary }],
+          structuredContent: {
+            upload_id: uploadId,
+            project: args.project,
+            mode: "commit",
+            nodes: committedCounts.nodes,
+            edges: committedCounts.edges,
+            ...(committedCounts.commit ? { commit: committedCounts.commit } : {}),
+          },
+        };
+      } catch (err) {
+        return mapError(err, log, "graph_code_sync");
       }
     },
   );

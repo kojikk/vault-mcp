@@ -122,6 +122,29 @@ export class VaultPaths {
   }
 
   /**
+   * Resolve a code-namespace snapshot path for WRITING. Accepts only a validated project
+   * name (/^[a-z0-9][a-z0-9-]*$/), resolving strictly to _system/graph/code/<project>.jsonl.
+   * Does not expand WRITABLE_EXTENSIONS.
+   */
+  resolveCodeSnapshotWrite(project: string): string {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(project)) {
+      throw new CoreError("INVALID_NAME", `invalid code project name: ${project}`);
+    }
+    const rel = `_system/graph/code/${project}.jsonl`;
+    assertSane(rel);
+    const candidate = path.resolve(this.root, rel);
+    if (!isWithin(this.root, candidate)) {
+      throw new CoreError("OUTSIDE_VAULT", "path escapes the vault");
+    }
+    const relFromRoot = path.relative(this.root, candidate);
+    if (touchesReserved(relFromRoot)) {
+      throw new CoreError("RESERVED_PATH", "writing into .git/.obsidian/.trash is not allowed");
+    }
+    assertRealWithin(this.root, candidate);
+    return candidate;
+  }
+
+  /**
    * Resolve a vault-relative DIRECTORY path (for node creation / moves). No extension
    * check; reserved directories are still denied.
    */

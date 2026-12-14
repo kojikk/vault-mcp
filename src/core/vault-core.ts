@@ -41,6 +41,8 @@ export interface TreeNode {
 export interface Tx {
   /** Atomically write a file (extension-allowlisted, confined). */
   writeFile(rel: string, contents: string): void;
+  /** Atomically write a code-namespace snapshot (_system/graph/code/<project>.jsonl). */
+  writeCodeSnapshot(project: string, contents: string): void;
   /** Create a directory (and parents) inside the vault. */
   mkdir(rel: string): void;
   /** Move/rename a path within the vault (used by move/promote/soft_delete). */
@@ -277,6 +279,30 @@ export class VaultCore {
         undo.push(() => {
           if (prior === null) rmSync(abs, { force: true });
           else atomicWrite(abs, prior);
+        });
+        record(abs);
+      },
+      writeCodeSnapshot: (project, contents) => {
+        const abs = this.paths.resolveCodeSnapshotWrite(project);
+        const dir = path.dirname(abs);
+        let topMissing: string | null = null;
+        if (!existsSync(dir)) {
+          let top = dir;
+          for (let parent = path.dirname(top); !existsSync(parent) && isWithin(this.paths.root, parent); parent = path.dirname(top)) {
+            top = parent;
+          }
+          topMissing = top;
+          mkdirSync(dir, { recursive: true });
+        }
+        const prior = existsSync(abs) ? readFileSync(abs, "utf8") : null;
+        atomicWrite(abs, contents);
+        undo.push(() => {
+          if (prior === null) {
+            rmSync(abs, { force: true });
+            if (topMissing !== null) rmSync(topMissing, { recursive: true, force: true });
+          } else {
+            atomicWrite(abs, prior);
+          }
         });
         record(abs);
       },

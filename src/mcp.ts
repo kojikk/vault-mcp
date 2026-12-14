@@ -6,6 +6,7 @@ import { registerWriteTools } from "./tools/write.js";
 import { registerEditTools } from "./tools/edit.js";
 import { registerStructuralTools } from "./tools/structural.js";
 import { registerGraphTools } from "./tools/graph.js";
+import { CodeUploadStaging } from "./core/graph/store.js";
 import { registerRetrievalTool } from "./tools/retrieval.js";
 import { registerPdfTools } from "./tools/pdf.js";
 
@@ -33,7 +34,7 @@ const INSTRUCTIONS = `Это второй мозг пользователя (Obs
 
 Результат find_notes указывает на возможный источник. Перед ответом открой страницу (read_file) и опирайся на явные утверждения в ней. Если подтверждения нет, скажи, что ответ неизвестен. Балл определяет порядок кандидатов.
 
-Код-граф (ns:"code:<project>"): рёбра только calls/imports/instantiates/extends/decorates — НЕ знает cross-process связи (PubSub/HTTP/очереди), динамику/рефлексию/DI, CSS/SQL/конфиг; за этим — ns:kb и исходники. Устаревает на каждой правке кода — не считай его истиной без проверки, если давно не синкался.
+Код-граф (ns:"code:<project>"): рёбра только calls/imports/instantiates/extends/decorates — НЕ знает cross-process связи (PubSub/HTTP/очереди), динамику/рефлексию/DI, CSS/SQL/конфиг; за этим — ns:kb и исходники. Устаревает на каждой правке кода — не считай его истиной без проверки, если давно не синкался. Для обновления снимка \`code:<project>\` по MCP используй \`graph_code_sync\` (не трогает kb-заметки).
 
 Для правок предпочитай edit_note. Для полной перезаписи update_hot, update_memory, update_index передай expected_revision из чтения. При CONFLICT перечитай и объедини изменения. Для повтора той же записи используй прежний уникальный idempotency_key.
 
@@ -43,6 +44,7 @@ const INSTRUCTIONS = `Это второй мозг пользователя (Obs
 
 export function makeServerFactory(ctx: ToolContext): () => McpServer {
   const ledger = new IdempotencyLedger();
+  const codeStaging = new CodeUploadStaging();
   return () => {
     const server = new McpServer(
       { name: "vault-mcp", version: "0.3.0" },
@@ -52,7 +54,7 @@ export function makeServerFactory(ctx: ToolContext): () => McpServer {
     registerWriteTools(server, ctx, ledger);
     registerEditTools(server, ctx, ledger);
     registerStructuralTools(server, ctx);
-    registerGraphTools(server, ctx, ledger);
+    registerGraphTools(server, ctx, ledger, codeStaging);
     registerRetrievalTool(server, ctx);
     registerPdfTools(server, ctx, ledger);
     return server;

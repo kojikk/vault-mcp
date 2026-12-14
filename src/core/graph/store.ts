@@ -1,5 +1,6 @@
 import { VaultPaths } from "../paths.js";
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import type { VaultCore } from "../vault-core.js";
@@ -107,7 +108,7 @@ export const CODE_DIR = "_system/graph/code";
 /** Project names are part of a filesystem path; keep them to a strict, traversal-proof set. */
 const PROJECT_RE = /^[a-z0-9][a-z0-9-]*$/;
 /** Per-namespace size cap (snapshots are machine-generated; guard against a runaway file). */
-const MAX_CODE_BYTES = 16 * 1024 * 1024;
+export const MAX_CODE_BYTES = 16 * 1024 * 1024;
 
 export function isValidProject(project: string): boolean {
   return PROJECT_RE.test(project);
@@ -119,7 +120,7 @@ export function codeNsRel(project: string): string {
   return `${CODE_DIR}/${project}.jsonl`;
 }
 
-const CodeMetaSchema = z.object({
+export const CodeMetaSchema = z.object({
   t: z.literal("meta"),
   project: z.string().min(1).max(80),
   repo: z.string().max(300).optional(),
@@ -128,7 +129,7 @@ const CodeMetaSchema = z.object({
   generator: z.string().max(120).optional(),
 });
 
-const CodeNodeSchema = z.object({
+export const CodeNodeSchema = z.object({
   t: z.literal("node"),
   id: z.string().min(1).max(400),
   kind: z.enum(["module", "class", "function", "method", "note"]),
@@ -137,7 +138,7 @@ const CodeNodeSchema = z.object({
   sig: z.string().max(400).optional(),
 });
 
-const CodeEdgeSchema = z.object({
+export const CodeEdgeSchema = z.object({
   t: z.literal("edge"),
   src: z.string().min(1).max(400),
   tgt: z.string().min(1).max(400),
@@ -267,4 +268,188 @@ export function listCodeNamespaces(vaultRoot: string): CodeNamespaceMeta[] {
     }
   }
   return out.sort((a, b) => a.project.localeCompare(b.project));
+}
+
+export interface CodeSnapshotPayload {
+  project: string;
+  meta: Omit<z.infer<typeof CodeMetaSchema>, "t" | "project">;
+  nodes: Array<Omit<z.infer<typeof CodeNodeSchema>, "t">>;
+  edges: Array<Omit<z.infer<typeof CodeEdgeSchema>, "t">>;
+}
+
+function parseOrThrow<T>(schema: z.ZodType<T>, input: unknown, label: string): T {
+  const res = schema.safeParse(input);
+  if (!res.success) {
+    const issue = res.error.issues[0];
+    throw new CoreError("INVALID_NAME", `invalid ${label}: ${issue?.message ?? "schema validation failed"}`);
+  }
+  return res.data;
+}
+
+/**
+ * Validate, re-serialize to JSONL, and atomically write a project's code-graph snapshot
+ * through the normal mutation pipeline (locked, journaled, committed).
+ */
+export async function writeCodeSnapshot(core: VaultCore, payload: CodeSnapshotPayload): Promise<string> {
+  const { project } = payload;
+  if (!isValidProject(project)) {
+    throw new CoreError("INVALID_NAME", `invalid code project name: ${project}`);
+  }
+  const metaLine = parseOrThrow(CodeMetaSchema, { t: "meta", project, ...payload.meta }, "code meta");
+  const nodeLines = payload.nodes.map((n) => parseOrThrow(CodeNodeSchema, { t: "node", ...n }, "code node"));
+  const edgeLines = payload.edges.map((e) => parseOrThrow(CodeEdgeSchema, { t: "edge", ...e }, "code edge"));
+
+  const jsonl =
+    [
+      JSON.stringify(metaLine),
+      ...nodeLines.map((n) => JSON.stringify(n)),
+      ...edgeLines.map((e) => JSON.stringify(e)),
+    ].join("\n") + "\n";
+
+  const bytes = Buffer.byteLength(jsonl, "utf8");
+  if (bytes > MAX_CODE_BYTES) {
+    throw new CoreError("INVALID_NAME", `code snapshot for ${project} exceeds MAX_CODE_BYTES (${bytes} > ${MAX_CODE_BYTES})`);
+  }
+
+  const commit = metaLine.commit;
+  await core.mutate({
+    op: "graph_code_sync",
+    message: `codegraph: ${project}${commit ? " @ " + commit.slice(0, 8) : ""}`,
+    journal: {
+      project,
+      nodes: nodeLines.length,
+      edges: edgeLines.length,
+      ...(commit ? { commit: commit.slice(0, 12) } : {}),
+    },
+    body: async (tx) => tx.writeCodeSnapshot(project, jsonl),
+  });
+
+  return `codegraph: ${project} — ${nodeLines.length} nodes, ${edgeLines.length} edges, ${bytes} bytes${commit ? ` @ ${commit.slice(0, 8)}` : ""}`;
+}
+
+interface StagedCodeUpload {
+  uploadId: string;
+  project: string;
+  meta: Omit<z.infer<typeof CodeMetaSchema>, "t" | "project">;
+  nodes: Array<Omit<z.infer<typeof CodeNodeSchema>, "t">>;
+  edges: Array<Omit<z.infer<typeof CodeEdgeSchema>, "t">>;
+  approxBytes: number;
+  updatedAt: number;
+}
+
+/**
+ * In-memory staging for chunked code-graph uploads (stays well below HTTP body limits
+ * while assembling snapshots up to MAX_CODE_BYTES).
+ */
+export class CodeUploadStaging {
+  private readonly sessions = new Map<string, StagedCodeUpload>();
+
+  constructor(
+    private readonly ttlMs: number = 5 * 60 * 1000,
+    private readonly maxSessions: number = 8,
+    private readonly maxBytes: number = MAX_CODE_BYTES,
+  ) {}
+
+  private prune(now = Date.now()): void {
+    for (const [id, s] of this.sessions) {
+      if (now - s.updatedAt > this.ttlMs) this.sessions.delete(id);
+    }
+  }
+
+  private measure(lines: unknown[]): number {
+    let bytes = 0;
+    for (const line of lines) {
+      bytes += Buffer.byteLength(JSON.stringify(line), "utf8") + 1;
+    }
+    return bytes;
+  }
+
+  begin(
+    project: string,
+    meta: Omit<z.infer<typeof CodeMetaSchema>, "t" | "project">,
+    initialNodes: Array<Omit<z.infer<typeof CodeNodeSchema>, "t">> = [],
+    initialEdges: Array<Omit<z.infer<typeof CodeEdgeSchema>, "t">> = [],
+  ): string {
+    const now = Date.now();
+    this.prune(now);
+    if (!isValidProject(project)) {
+      throw new CoreError("INVALID_NAME", `invalid code project name: ${project}`);
+    }
+    if (this.sessions.size >= this.maxSessions) {
+      throw new CoreError("LOCK_TIMEOUT", "too many active code upload sessions");
+    }
+    parseOrThrow(CodeMetaSchema, { t: "meta", project, ...meta }, "code meta");
+    for (const n of initialNodes) parseOrThrow(CodeNodeSchema, { t: "node", ...n }, "code node");
+    for (const e of initialEdges) parseOrThrow(CodeEdgeSchema, { t: "edge", ...e }, "code edge");
+
+    const approxBytes =
+      this.measure([{ t: "meta", project, ...meta }]) +
+      this.measure(initialNodes.map((n) => ({ t: "node", ...n }))) +
+      this.measure(initialEdges.map((e) => ({ t: "edge", ...e })));
+    if (approxBytes > this.maxBytes) {
+      throw new CoreError("INVALID_NAME", `staged code snapshot exceeds MAX_CODE_BYTES (${approxBytes} > ${this.maxBytes})`);
+    }
+
+    const uploadId = randomUUID();
+    this.sessions.set(uploadId, {
+      uploadId,
+      project,
+      meta,
+      nodes: [...initialNodes],
+      edges: [...initialEdges],
+      approxBytes,
+      updatedAt: now,
+    });
+    return uploadId;
+  }
+
+  append(
+    uploadId: string,
+    project: string,
+    nodes: Array<Omit<z.infer<typeof CodeNodeSchema>, "t">> = [],
+    edges: Array<Omit<z.infer<typeof CodeEdgeSchema>, "t">> = [],
+  ): { nodes: number; edges: number; bytes: number } {
+    const now = Date.now();
+    this.prune(now);
+    const session = this.sessions.get(uploadId);
+    if (!session) {
+      throw new CoreError("NOT_FOUND", `unknown or expired upload_id: ${uploadId}`);
+    }
+    if (session.project !== project) {
+      throw new CoreError("CONFLICT", `upload_id ${uploadId} belongs to project ${session.project}`);
+    }
+    for (const n of nodes) parseOrThrow(CodeNodeSchema, { t: "node", ...n }, "code node");
+    for (const e of edges) parseOrThrow(CodeEdgeSchema, { t: "edge", ...e }, "code edge");
+
+    const addedBytes =
+      this.measure(nodes.map((n) => ({ t: "node", ...n }))) +
+      this.measure(edges.map((e) => ({ t: "edge", ...e })));
+    if (session.approxBytes + addedBytes > this.maxBytes) {
+      throw new CoreError("INVALID_NAME", `staged code snapshot exceeds MAX_CODE_BYTES`);
+    }
+
+    session.nodes.push(...nodes);
+    session.edges.push(...edges);
+    session.approxBytes += addedBytes;
+    session.updatedAt = now;
+    return { nodes: session.nodes.length, edges: session.edges.length, bytes: session.approxBytes };
+  }
+
+  take(uploadId: string, project: string): CodeSnapshotPayload {
+    this.prune();
+    const session = this.sessions.get(uploadId);
+    if (!session) {
+      throw new CoreError("NOT_FOUND", `unknown or expired upload_id: ${uploadId}`);
+    }
+    if (session.project !== project) {
+      throw new CoreError("CONFLICT", `upload_id ${uploadId} belongs to project ${session.project}`);
+    }
+    this.sessions.delete(uploadId);
+    return {
+      project: session.project,
+      meta: session.meta,
+      nodes: session.nodes,
+      edges: session.edges,
+    };
+  }
 }

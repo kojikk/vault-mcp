@@ -26,11 +26,14 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, statSyn
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import { Agent, request as httpsRequest } from "node:https";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 // ----------------------------- args -----------------------------
 
 function parseArgs(argv) {
-  const out = { from: "graphify", commit: true };
+  const out = { from: "graphify", commit: true, viaMcp: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -41,6 +44,8 @@ function parseArgs(argv) {
     else if (a === "--graphify-out") out.graphifyOut = next();
     else if (a === "--db") out.db = next();
     else if (a === "--no-commit") out.commit = false;
+    else if (a === "--via-mcp") out.viaMcp = true;
+    else if (a === "--remote-config") out.remoteConfig = next();
     else if (a === "-h" || a === "--help") out.help = true;
     else die(`unknown argument: ${a}`);
   }
@@ -55,13 +60,15 @@ function die(msg) {
 const HELP = `codegraph-sync — sync a project's code graph into a vault code namespace.
 
   --project <name>     required; [a-z0-9][a-z0-9-]* — the namespace id (code:<name>)
-  --vault <path>       required; the Obsidian vault root
+  --vault <path>       required unless --via-mcp; the Obsidian vault root
   --repo <path>        project root to scan / find graphify-out (default: cwd)
   --from <src>         codegraph | graphify (default) | ts-naive
   --graphify-out <p>   path to graph.json (default: <repo>/graphify-out/graph.json)
   --db <path>          (--from codegraph) path to codegraph.db
                        (default: <repo>/.codegraph/codegraph.db)
   --no-commit          write the file but do not git-commit in the vault
+  --via-mcp            push snapshot over HTTPS MCP (graph_code_sync) instead of local disk
+  --remote-config <p>  path to remote.json (default: $VAULT_REMOTE_CONFIG or ../secrets/remote.json)
 
   --from codegraph reads the SQLite index produced by \`codegraph init/index\`
   (@colbymchenry/codegraph, tree-sitter, 24+ languages) — the rich path with
@@ -442,9 +449,185 @@ function gitCommit(vault, relFile, project, commit) {
   }
 }
 
+// ----------------------------- remote MCP transport -----------------------------
+
+const SINGLE_CALL_LIMIT_BYTES = 350 * 1024;
+const CHUNK_TARGET_BYTES = 280 * 1024;
+
+const httpsAgent = new Agent({ keepAlive: true, maxCachedSessions: 0 });
+class BeforeSendError extends Error {}
+
+function exchange(route, requestBody, token, connectMs) {
+  return new Promise((complete, reject) => {
+    let submitted = false;
+    const req = httpsRequest(
+      {
+        ...route,
+        agent: httpsAgent,
+        path: "/mcp",
+        method: "POST",
+        rejectUnauthorized: true,
+        signal: AbortSignal.timeout(50_000),
+        headers: {
+          Host: route.servername,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: "Bearer " + token,
+        },
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("error", reject);
+        res.on("data", (chunk) => {
+          body += chunk;
+          if (body.length > 32 * 1024 * 1024) res.destroy(new Error("MCP reply too large"));
+        });
+        res.on("end", () => {
+          if (res.statusCode === 200 || res.statusCode === 202) complete(body);
+          else reject(new Error("MCP HTTP " + res.statusCode));
+        });
+      },
+    );
+    const timer = setTimeout(() => req.destroy(new Error("TLS connect timeout")), connectMs);
+    req.once("error", (err) => {
+      clearTimeout(timer);
+      reject(submitted ? err : new BeforeSendError("TLS connection unavailable"));
+    });
+    req.once("socket", (socket) => {
+      const submit = () => {
+        clearTimeout(timer);
+        if (req.destroyed || submitted) return;
+        if (!socket.authorized) return void req.destroy(new Error("Untrusted peer"));
+        submitted = true;
+        req.end(requestBody);
+      };
+      if (socket.authorized) submit();
+      else socket.once("secureConnect", submit);
+    });
+  });
+}
+
+async function forwardMcp(direct, local, body, token) {
+  for (const candidate of local ? [local, direct, direct, direct] : [direct, direct, direct]) {
+    try {
+      return await exchange(candidate, body, token, candidate === local ? 1200 : 2400);
+    } catch (error) {
+      if (!(error instanceof BeforeSendError)) throw error;
+    }
+  }
+  throw new BeforeSendError("No authenticated route to Vault MCP");
+}
+
+function loadRemoteRoutes(configPath) {
+  if (!existsSync(configPath)) die(`remote config not found: ${configPath}`);
+  const settings = JSON.parse(readFileSync(configPath, "utf8"));
+  if (!settings.url || !settings.tokenFile) die("invalid remote config: url and tokenFile are required");
+  const url = new URL(settings.url);
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/mcp" || url.search || url.hash) {
+    die("Expected a credential-free HTTPS /mcp URL in remote config");
+  }
+  const token = readFileSync(settings.tokenFile, "utf8").trim();
+  if (token.length < 32) die("Invalid remote credential");
+  const direct = { hostname: url.hostname, port: Number(url.port || 443), servername: url.hostname };
+  const local = settings.lanIp ? { ...direct, hostname: settings.lanIp, port: settings.lanPort ?? 443 } : undefined;
+  return { direct, local, token };
+}
+
+let nextRpcId = 1;
+
+async function callGraphCodeSync(routes, args) {
+  const reqBody = JSON.stringify({
+    jsonrpc: "2.0",
+    id: nextRpcId++,
+    method: "tools/call",
+    params: { name: "graph_code_sync", arguments: args },
+  });
+  const raw = await forwardMcp(routes.direct, routes.local, reqBody, routes.token);
+  const reply = JSON.parse(raw);
+  if (reply.error) {
+    throw new Error(`MCP error ${reply.error.code}: ${reply.error.message}`);
+  }
+  const res = reply.result;
+  if (res?.isError) {
+    const msg = (res.content ?? []).map((c) => c.text).join("\n") || "tool error";
+    throw new Error(msg);
+  }
+  return res;
+}
+
+async function syncViaMcp(routes, project, meta, nodes, edges) {
+  const { t: _tm, project: _tp, ...mcpMeta } = meta;
+  const mcpNodes = nodes.map(({ t: _t, ...rest }) => rest);
+  const mcpEdges = edges.map(({ t: _t, ...rest }) => rest);
+
+  const replaceArgs = {
+    project,
+    mode: "replace",
+    meta: mcpMeta,
+    nodes: mcpNodes,
+    edges: mcpEdges,
+    idempotency_key: randomUUID(),
+  };
+
+  if (Buffer.byteLength(JSON.stringify(replaceArgs), "utf8") <= SINGLE_CALL_LIMIT_BYTES) {
+    const res = await callGraphCodeSync(routes, replaceArgs);
+    return (res.content ?? []).map((c) => c.text).join("\n");
+  }
+
+  const beginRes = await callGraphCodeSync(routes, { project, mode: "begin", meta: mcpMeta });
+  let uploadId = beginRes.structuredContent?.upload_id;
+  if (!uploadId) {
+    const txt = (beginRes.content ?? []).map((c) => c.text).join("\n");
+    uploadId = /upload_id:\s*(\S+)/.exec(txt)?.[1];
+  }
+  if (!uploadId) throw new Error("server did not return upload_id on begin");
+
+  let nodeIdx = 0;
+  let edgeIdx = 0;
+  while (nodeIdx < mcpNodes.length || edgeIdx < mcpEdges.length) {
+    const chunkNodes = [];
+    const chunkEdges = [];
+    let chunkBytes = Buffer.byteLength(JSON.stringify({ project, mode: "append", upload_id: uploadId, nodes: [], edges: [] }), "utf8");
+
+    while (nodeIdx < mcpNodes.length) {
+      const item = mcpNodes[nodeIdx];
+      const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 1;
+      if (chunkBytes + itemBytes > CHUNK_TARGET_BYTES && (chunkNodes.length > 0 || chunkEdges.length > 0)) break;
+      chunkNodes.push(item);
+      chunkBytes += itemBytes;
+      nodeIdx++;
+    }
+    while (edgeIdx < mcpEdges.length) {
+      const item = mcpEdges[edgeIdx];
+      const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 1;
+      if (chunkBytes + itemBytes > CHUNK_TARGET_BYTES && (chunkNodes.length > 0 || chunkEdges.length > 0)) break;
+      chunkEdges.push(item);
+      chunkBytes += itemBytes;
+      edgeIdx++;
+    }
+
+    await callGraphCodeSync(routes, {
+      project,
+      mode: "append",
+      upload_id: uploadId,
+      nodes: chunkNodes,
+      edges: chunkEdges,
+    });
+  }
+
+  const commitRes = await callGraphCodeSync(routes, {
+    project,
+    mode: "commit",
+    upload_id: uploadId,
+    idempotency_key: randomUUID(),
+  });
+  return (commitRes.content ?? []).map((c) => c.text).join("\n");
+}
+
 // ----------------------------- main -----------------------------
 
-function main() {
+async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     process.stdout.write(HELP);
@@ -452,9 +635,12 @@ function main() {
   }
   if (!args.project) die("--project is required");
   if (!/^[a-z0-9][a-z0-9-]*$/.test(args.project)) die(`invalid --project '${args.project}': must match [a-z0-9][a-z0-9-]*`);
-  if (!args.vault) die("--vault is required");
-  const vault = path.resolve(args.vault);
-  if (!existsSync(vault) || !statSync(vault).isDirectory()) die(`vault not found: ${vault}`);
+  let vault;
+  if (!args.viaMcp) {
+    if (!args.vault) die("--vault is required (or pass --via-mcp)");
+    vault = path.resolve(args.vault);
+    if (!existsSync(vault) || !statSync(vault).isDirectory()) die(`vault not found: ${vault}`);
+  }
   const repo = path.resolve(args.repo ?? process.cwd());
   if (!existsSync(repo)) die(`repo not found: ${repo}`);
 
@@ -481,6 +667,17 @@ function main() {
     scanned: new Date().toISOString().slice(0, 10),
     generator: result.generator,
   };
+
+  if (args.viaMcp) {
+    const configPath =
+      args.remoteConfig ??
+      process.env.VAULT_REMOTE_CONFIG ??
+      fileURLToPath(new URL("../secrets/remote.json", import.meta.url));
+    const routes = loadRemoteRoutes(configPath);
+    const summary = await syncViaMcp(routes, args.project, meta, result.nodes, result.edges);
+    process.stdout.write(`codegraph-sync (mcp): ${summary}\n`);
+    return;
+  }
 
   const jsonl =
     [JSON.stringify(meta), ...result.nodes.map((n) => JSON.stringify(n)), ...result.edges.map((e) => JSON.stringify(e))].join("\n") +
@@ -511,4 +708,6 @@ function originRemote(repo) {
   }
 }
 
-main();
+main().catch((err) => {
+  die(err?.message ?? String(err));
+});

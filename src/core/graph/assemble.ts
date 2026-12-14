@@ -59,6 +59,7 @@ export class GraphIndex {
 
   invalidate(): void {
     this.cache = null;
+    this.codeCache.clear();
   }
 
   get(): Graph {
