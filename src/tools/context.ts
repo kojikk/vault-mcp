@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import type { VaultCore } from "../core/vault-core.js";
 import type { GraphIndex } from "../core/graph/assemble.js";
+import type { SemanticSearch } from "../core/semantic/search.js";
 import type { Logger } from "../logger.js";
 import { isCoreError } from "../core/errors.js";
 
@@ -8,6 +10,7 @@ export interface ToolContext {
   core: VaultCore;
   /** Process-lifetime graph index (invalidated by the core's mutation listener). */
   graph: GraphIndex;
+  semantic?: SemanticSearch;
   log: Logger;
 }
 
@@ -37,4 +40,8 @@ export function mapError(err: unknown, log: Logger, op: string): ToolResult {
   }
   log.error("tool_error", { op, reason: (err as Error).message });
   return errorResult("internal error");
+}
+
+export function revision(body: string): string {
+  return createHash("sha256").update(body, "utf8").digest("hex");
 }

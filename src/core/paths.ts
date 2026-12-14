@@ -20,7 +20,7 @@ import { CoreError } from "./errors.js";
 export const WRITABLE_EXTENSIONS = new Set([".md", ".canvas"]);
 
 /** Directory names that callers may never write into directly. */
-export const RESERVED_DIRS = new Set([".git", ".obsidian", ".trash"]);
+export const RESERVED_DIRS = new Set([".git", ".obsidian", ".trash", ".stversions", ".stfolder", ".stignore"]);
 
 const WIN = process.platform === "win32";
 
@@ -91,6 +91,10 @@ export class VaultPaths {
     assertRealWithin(this.root, candidate);
     if (!existsSync(candidate)) {
       throw new CoreError("NOT_FOUND", "no such path in the vault");
+    }
+    if (touchesReserved(path.relative(this.root, candidate)) ||
+        touchesReserved(path.relative(this.root, realpathSync(candidate)))) {
+      throw new CoreError("RESERVED_PATH", "internal metadata cannot be read");
     }
     return candidate;
   }

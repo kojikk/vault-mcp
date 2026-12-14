@@ -1,0 +1,17 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+:8080 {
+	request_body {
+		max_size 1MB
+	}
+	@api path /healthz /mcp
+	handle @api {
+		reverse_proxy vault-mcp:8787 {
+			header_up X-Forwarded-For {http.request.header.X-Real-IP}
+		}
+	}
+	respond 404
+}

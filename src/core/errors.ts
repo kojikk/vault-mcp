@@ -12,6 +12,7 @@ export type CoreErrorCode =
   | "ALREADY_EXISTS"
   | "NOT_A_FILE"
   | "NOT_A_DIRECTORY"
+  | "CONFLICT"
   | "LOCK_TIMEOUT"
   | "INVALID_NAME"
   | "TXN_FAILED";

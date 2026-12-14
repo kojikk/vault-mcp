@@ -69,6 +69,12 @@ export function search(
     "-g",
     "!.trash",
     "-g",
+    "!.stversions",
+    "-g",
+    "!*.sync-conflict-*.md",
+    "-g",
+    "!_system/graph/code",
+    "-g",
     "!.tmp-*",
   ];
   // Zone scoping. An inclusive glob makes ripgrep search only matching files; exclusive

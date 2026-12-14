@@ -62,11 +62,6 @@ export function registerEditTools(server: McpServer, ctx: ToolContext, ledger: I
     },
     async (args) => {
       try {
-        if (args.idempotency_key) {
-          const prev = ledger.get(args.idempotency_key);
-          if (prev) return textResult(`(idempotent replay — not re-applied) ${prev}`);
-        }
-
         const rel = args.path;
         if (isLogFile(rel)) {
           throw new CoreError("RESERVED_PATH", "_log.md is the append-only audit journal and cannot be edited");
@@ -75,43 +70,46 @@ export function registerEditTools(server: McpServer, ctx: ToolContext, ledger: I
           throw new CoreError("RESERVED_PATH", "_raw/ is append-only; edit its body is not allowed (use mark_raw_ingested for the flag)");
         }
 
-        // readTextFile validates existence, confinement and that it is a file (NOT_FOUND / NOT_A_FILE).
-        const before = core.readTextFile(rel);
-        const occ = countOccurrences(before, args.old_string);
-        const expected = args.expected_occurrences ?? 1;
-        if (occ === 0) {
-          throw new CoreError("NOT_FOUND", "old_string was not found in the file");
-        }
-        if (occ !== expected) {
-          throw new CoreError(
-            "INVALID_NAME",
-            `old_string occurs ${occ} time(s) but expected ${expected}; refine old_string or set expected_occurrences`,
-          );
-        }
-        if (args.new_string === args.old_string) {
-          throw new CoreError("INVALID_NAME", "new_string is identical to old_string; nothing to change");
-        }
+        const prepare = (before: string) => {
+          const occ = countOccurrences(before, args.old_string);
+          const expected = args.expected_occurrences ?? 1;
+          if (occ === 0) {
+            throw new CoreError("NOT_FOUND", "old_string was not found in the file");
+          }
+          if (occ !== expected) {
+            throw new CoreError(
+              "INVALID_NAME",
+              `old_string occurs ${occ} time(s) but expected ${expected}; refine old_string or set expected_occurrences`,
+            );
+          }
+          if (args.new_string === args.old_string) {
+            throw new CoreError("INVALID_NAME", "new_string is identical to old_string; nothing to change");
+          }
 
-        const after = replaceAll(before, args.old_string, args.new_string);
-        const delta = after.length - before.length;
-        const warn = bigDeletionWarning(before.length, delta);
-
+          const after = replaceAll(before, args.old_string, args.new_string);
+          const delta = after.length - before.length;
+          const warn = bigDeletionWarning(before.length, delta);
+          return { after, occ, delta, warn };
+        };
         if (!args.confirm) {
+          const before = core.readTextFile(rel);
+          const { occ, delta, warn } = prepare(before);
           return textResult(planText(rel, occ, delta, before, args.old_string, args.new_string, warn));
         }
 
-        await core.mutate({
+        const summary = await ledger.run("edit_note", args.idempotency_key, args, () => core.mutate({
           op: "edit_note",
           message: `edit_note: ${rel}`,
-          journal: { path: rel, occurrences: occ, delta },
+          journal: { path: rel },
           body: async (tx) => {
+            // Check the anchor against the committed predecessor while holding the write gate.
+            const { after, occ, delta, warn } = prepare(tx.read(rel));
             tx.writeFile(rel, after);
+            return "edited " + rel + ": replaced " + occ + " occurrence(s), net " +
+              (delta >= 0 ? "+" : "") + delta + " chars" + (warn ? "\n" + warn : "");
           },
-        });
-
-        const summary = `edited ${rel}: replaced ${occ} occurrence(s), net ${delta >= 0 ? "+" : ""}${delta} chars`;
-        if (args.idempotency_key) ledger.record(args.idempotency_key, summary);
-        return textResult(warn ? `${summary}\n${warn}` : summary);
+        }));
+        return textResult(summary);
       } catch (err) {
         return mapError(err, log, "edit_note");
       }

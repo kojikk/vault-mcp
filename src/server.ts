@@ -25,8 +25,8 @@ export function startServer(opts: {
   const app = express();
 
   app.disable("x-powered-by");
-  // Caddy is the only proxy and sits on loopback.
-  app.set("trust proxy", "loopback");
+  // In the isolated Compose network only the gateway reaches this port.
+  app.set("trust proxy", config.behindGateway ? 1 : "loopback");
 
   const limiter = rateLimit({
     windowMs: config.rateLimit.windowMs,
@@ -37,6 +37,11 @@ export function startServer(opts: {
   });
 
   const auth = makeAuthMiddleware(config, log);
+  // This endpoint is exclusively for native clients. Do not accept cross-origin browser calls.
+  app.use("/mcp", (req, res, next) => {
+    if (req.headers.origin !== undefined) return void res.status(403).json({ error: "origin not allowed" });
+    next();
+  });
 
   // Liveness probe — unauthenticated, returns nothing sensitive.
   app.get("/healthz", (_req, res) => {
@@ -53,6 +58,7 @@ export function startServer(opts: {
       const server = makeServer();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined, // stateless
+        enableJsonResponse: true,
       });
       res.on("close", () => {
         transport.close().catch(() => undefined);

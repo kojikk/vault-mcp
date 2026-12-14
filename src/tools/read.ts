@@ -3,7 +3,7 @@ import matter from "gray-matter";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import path from "node:path";
 import type { ToolContext } from "./context.js";
-import { textResult, mapError } from "./context.js";
+import { revision, textResult, mapError } from "./context.js";
 import { wrapUntrusted } from "./untrusted.js";
 import { search } from "../core/search.js";
 import { runLint } from "../core/lint.js";
@@ -79,7 +79,10 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         const parts: string[] = [];
         if (core.pathExists(homeRel)) parts.push(wrapUntrusted(homeRel, core.readTextFile(homeRel)));
         else parts.push(`(no _home.md at ${homeRel})`);
-        if (core.pathExists(memRel)) parts.push(wrapUntrusted(memRel, core.readTextFile(memRel)));
+        if (core.pathExists(memRel)) {
+          const memory = core.readTextFile(memRel);
+          parts.push("memory expected_revision: " + revision(memory) + "\n" + wrapUntrusted(memRel, memory));
+        }
         else parts.push(`(no _memory.md at ${memRel})`);
         return textResult(parts.join("\n\n"));
       } catch (err) {
@@ -101,7 +104,7 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
     async (args) => {
       try {
         const body = core.readTextFile(args.path);
-        return textResult(wrapUntrusted(args.path, body));
+        return textResult("expected_revision: " + revision(body) + "\n" + wrapUntrusted(args.path, body));
       } catch (err) {
         return mapError(err, log, "read_file");
       }
@@ -118,8 +121,9 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
     },
     async () => {
       try {
-        const body = core.pathExists("_index.md") ? core.readTextFile("_index.md") : "(empty: no _index.md yet)";
-        return textResult(wrapUntrusted("_index.md", body));
+        const exists = core.pathExists("_index.md");
+        const body = exists ? core.readTextFile("_index.md") : "(empty: no _index.md yet)";
+        return textResult("expected_revision: " + (exists ? revision(body) : "missing") + "\n" + wrapUntrusted("_index.md", body));
       } catch (err) {
         return mapError(err, log, "read_index");
       }
@@ -136,14 +140,15 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
     },
     async () => {
       try {
-        const body = core.pathExists("_hot.md") ? core.readTextFile("_hot.md") : "(empty: no _hot.md yet)";
+        const exists = core.pathExists("_hot.md");
+        const body = exists ? core.readTextFile("_hot.md") : "(empty: no _hot.md yet)";
         let digest = "";
         try {
           digest = graphDigest();
         } catch (err) {
           log.warn("graph_digest_failed", { reason: (err as Error).message });
         }
-        return textResult(wrapUntrusted("_hot.md", body) + digest);
+        return textResult("expected_revision: " + (exists ? revision(body) : "missing") + "\n" + wrapUntrusted("_hot.md", body) + digest);
       } catch (err) {
         return mapError(err, log, "read_hot");
       }

@@ -1,0 +1,61 @@
+# Deploy alongside a shared HTTPS ingress. The application has no outbound route.
+services:
+  vault-mcp:
+    build: .
+    image: vault-mcp:${RELEASE:?provide a release id}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [private]
+    tmpfs: [/tmp]
+    environment:
+      BIND_HOST: 0.0.0.0
+      PORT: "8787"
+      VAULT_ROOT: /vault
+      MCP_TOKEN_FILE: /run/secrets/mcp_token
+      MCP_BEHIND_GATEWAY: "true"
+      VAULT_SEMANTIC_MODE: ${VAULT_SEMANTIC_MODE:-hybrid}
+      VAULT_SEMANTIC_MODEL_DIR: /model
+      VAULT_SEMANTIC_CACHE_DIR: /index
+      RATE_LIMIT_MAX: "600"
+    secrets: [mcp_token]
+    volumes:
+      - ${DATA_ROOT:?set DATA_ROOT}/vault:/vault
+      - ${DATA_ROOT}/model:/model:ro
+      - ${DATA_ROOT}/cache:/index
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+  vault-edge:
+    image: caddy@sha256:86deaf5e3d3408a6ccec08fbb79989783dd26e206ae10bcf78a801dc8c9ab794
+    restart: unless-stopped
+    depends_on:
+      vault-mcp:
+        condition: service_healthy
+    read_only: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [private, ingress]
+    tmpfs: [/tmp, /data, /config]
+    volumes:
+      - ./deploy/gateway.caddy:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+networks:
+  private:
+    internal: true
+  ingress:
+    external: true
+secrets:
+  mcp_token:
+    file: ${DATA_ROOT}/secrets/mcp_token

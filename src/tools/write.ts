@@ -3,7 +3,7 @@ import matter from "gray-matter";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolContext, ToolResult } from "./context.js";
-import { textResult, mapError } from "./context.js";
+import { revision, textResult, mapError } from "./context.js";
 import { CoreError } from "../core/errors.js";
 import type { IdempotencyLedger } from "./idempotency.js";
 
@@ -30,16 +30,11 @@ export function registerWriteTools(server: McpServer, ctx: ToolContext, ledger: 
     .describe("Optional client operation id; a replayed key is applied at most once.");
 
   async function applyIdempotent(
-    key: string | undefined,
+    op: string,
+    args: { idempotency_key?: unknown },
     run: () => Promise<string>,
   ): Promise<ToolResult> {
-    if (key) {
-      const prev = ledger.get(key);
-      if (prev) return textResult(`(idempotent replay — not re-applied) ${prev}`);
-    }
-    const summary = await run();
-    if (key) ledger.record(key, summary);
-    return textResult(summary);
+    return textResult(await ledger.run(op, args.idempotency_key as string | undefined, args, run));
   }
 
   server.registerTool(
@@ -58,7 +53,7 @@ export function registerWriteTools(server: McpServer, ctx: ToolContext, ledger: 
     },
     async (args) => {
       try {
-        return await applyIdempotent(args.idempotency_key, async () => {
+        return await applyIdempotent("create_note", args, async () => {
           const body =
             args.frontmatter && Object.keys(args.frontmatter).length > 0
               ? matter.stringify(args.content, args.frontmatter)
@@ -97,7 +92,7 @@ export function registerWriteTools(server: McpServer, ctx: ToolContext, ledger: 
     },
     async (args) => {
       try {
-        return await applyIdempotent(args.idempotency_key, async () => {
+        return await applyIdempotent("append_to_home", args, async () => {
           const homeRel = path.posix.join(args.node, "_home.md");
           await core.mutate({
             op: "append_to_home",
@@ -137,7 +132,7 @@ export function registerWriteTools(server: McpServer, ctx: ToolContext, ledger: 
     },
     async (args) => {
       try {
-        return await applyIdempotent(args.idempotency_key, async () => {
+        return await applyIdempotent("add_raw", args, async () => {
           const category = args.category ?? "notes";
           const stamp = new Date().toISOString().replace(/[:.]/g, "-");
           const slug = slugify(args.title ?? "");
@@ -181,19 +176,29 @@ export function registerWriteTools(server: McpServer, ctx: ToolContext, ledger: 
       name,
       {
         title,
-        description,
-        inputSchema: { content: z.string().describe("Full new content (this REPLACES the file)."), idempotency_key: idemKey, ...extraInput },
+        description: description + " For existing files first read the revision and pass expected_revision. On CONFLICT reread and merge.",
+        inputSchema: {
+          content: z.string().describe("Full new content (this REPLACES the file)."),
+          expected_revision: z.string().regex(/^(missing|[a-f0-9]{64})$/).optional()
+            .describe("Revision from read_file, read_index, read_hot or read_node. Omit only to create a missing file."),
+          idempotency_key: idemKey,
+          ...extraInput,
+        },
         annotations: additive,
       },
       async (args) => {
         try {
-          return await applyIdempotent(args.idempotency_key as string | undefined, async () => {
+          return await applyIdempotent(name, args, async () => {
             const target = targetFor(args as { node?: string });
             await core.mutate({
               op: name,
               message: `${name}: ${target}`,
               journal: { target },
               body: async (tx) => {
+                const current = tx.exists(target) ? revision(tx.read(target)) : "missing";
+                if ((args.expected_revision ?? "missing") !== current) {
+                  throw new CoreError("CONFLICT", "reread the file and merge edits using its latest expected_revision");
+                }
                 tx.writeFile(target, (args.content as string).replace(/\s+$/, "") + "\n");
               },
             });
@@ -245,7 +250,7 @@ export function registerWriteTools(server: McpServer, ctx: ToolContext, ledger: 
     },
     async (args) => {
       try {
-        return await applyIdempotent(args.idempotency_key, async () => {
+        return await applyIdempotent("mark_raw_ingested", args, async () => {
           const rel = args.path;
           if (!isUnderRaw(rel)) throw new CoreError("INVALID_NAME", "path must be inside _raw/");
           await core.mutate({
@@ -285,7 +290,7 @@ export function registerWriteTools(server: McpServer, ctx: ToolContext, ledger: 
     },
     async (args) => {
       try {
-        return await applyIdempotent(args.idempotency_key, async () => {
+        return await applyIdempotent("append_contradiction", args, async () => {
           const date = args.date ?? new Date().toISOString().slice(0, 10);
           const cells = [date, args.concept, args.claim_a, args.source_a, args.claim_b, args.source_b, "open"].map(cell);
           const row = `| ${cells.join(" | ")} |`;

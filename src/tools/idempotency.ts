@@ -1,38 +1,44 @@
-/**
- * Idempotency ledger (§9 decision: client op_id + ledger).
- *
- * The bot's durable queue may replay a capture after a Desktop-offline window. To stop a
- * replay from creating duplicates, write tools accept an optional `idempotency_key`. The
- * ledger remembers recently applied keys and short-circuits repeats, returning the prior
- * outcome instead of mutating again.
- *
- * It is intentionally in-memory and bounded: for a single-user vault a restart window is an
- * acceptable gap, and dedup of meaning (not just exact replays) still lives in agent.md.
- */
+import { createHash } from "node:crypto";
+import { CoreError } from "../core/errors.js";
+
+type Entry = { digest: string; result: Promise<string>; finished?: number };
+
+/** Shared by all requests in one process. Successful retries survive for up to 24h, not a restart. */
 export class IdempotencyLedger {
-  private readonly seen = new Map<string, { at: number; summary: string }>();
+  private readonly seen = new Map<string, Entry>();
 
   constructor(
     private readonly ttlMs: number = 24 * 60 * 60 * 1000,
     private readonly maxEntries: number = 5000,
   ) {}
 
-  get(key: string): string | undefined {
-    const rec = this.seen.get(key);
-    if (!rec) return undefined;
-    if (Date.now() - rec.at > this.ttlMs) {
-      this.seen.delete(key);
-      return undefined;
+  async run(op: string, key: string | undefined, payload: unknown, apply: () => Promise<string>): Promise<string> {
+    if (!key) return apply();
+    const id = op + ":" + key;
+    const digest = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+    const previous = this.seen.get(id);
+    if (previous && (previous.finished === undefined || Date.now() - previous.finished <= this.ttlMs)) {
+      if (previous.digest !== digest) {
+        throw new CoreError("CONFLICT", "idempotency_key already used with different input");
+      }
+      return "(idempotent replay) " + await previous.result;
     }
-    return rec.summary;
-  }
-
-  record(key: string, summary: string): void {
+    this.seen.delete(id);
     if (this.seen.size >= this.maxEntries) {
-      // Evict the oldest entry (insertion order).
-      const oldest = this.seen.keys().next().value;
-      if (oldest !== undefined) this.seen.delete(oldest);
+      const oldest = [...this.seen].find(([, entry]) => entry.finished !== undefined);
+      if (!oldest) throw new CoreError("LOCK_TIMEOUT", "too many pending writes");
+      this.seen.delete(oldest[0]);
     }
-    this.seen.set(key, { at: Date.now(), summary });
+    // Reserve before the first await. Never evict in-flight writes or cache a failure.
+    const entry: Entry = { digest, result: Promise.resolve().then(apply) };
+    this.seen.set(id, entry);
+    try {
+      const summary = await entry.result;
+      entry.finished = Date.now();
+      return summary;
+    } catch (err) {
+      this.seen.delete(id);
+      throw err;
+    }
   }
 }

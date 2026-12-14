@@ -2,6 +2,7 @@ import { loadConfig, ConfigError } from "./config.js";
 import { createLogger } from "./logger.js";
 import { VaultCore } from "./core/vault-core.js";
 import { GraphIndex } from "./core/graph/assemble.js";
+import { startSemanticSearch } from "./core/semantic/service.js";
 import { makeServerFactory } from "./mcp.js";
 import { startServer } from "./server.js";
 
@@ -31,9 +32,12 @@ async function main(): Promise<void> {
   await core.init();
 
   const graph = new GraphIndex(core);
-  core.onMutation(() => graph.invalidate());
-
-  const makeServer = makeServerFactory({ core, graph, log });
+  const semantic = startSemanticSearch(core.root, log);
+  core.onMutation(() => {
+    graph.invalidate();
+    semantic?.invalidate();
+  });
+  const makeServer = makeServerFactory({ core, graph, log, semantic });
   const httpServer = startServer({ config, log, makeServer });
 
   const shutdown = (signal: string) => {

@@ -146,17 +146,7 @@ export function registerPdfTools(server: McpServer, ctx: ToolContext, ledger: Id
             });
             return `сохранено в ${rawRel} (ingested: false)`;
           };
-          if (args.idempotency_key) {
-            const prev = ledger.get(args.idempotency_key);
-            if (prev) savedNote = `\n(idempotent replay) ${prev}`;
-            else {
-              const s = await apply();
-              ledger.record(args.idempotency_key, s);
-              savedNote = `\n${s}`;
-            }
-          } else {
-            savedNote = `\n${await apply()}`;
-          }
+          savedNote = "\n" + await ledger.run("extract_pdf", args.idempotency_key, args, apply);
         }
 
         const head = `PDF: ${rel} — ${extracted.pages} стр., извлечено ${extracted.text.length} символов.${scanWarning}${truncNote}${savedNote}`;

@@ -17,6 +17,7 @@ export interface Config {
   /** Bearer token, compared in constant time. Never logged. */
   readonly token: string;
   readonly bindHost: string;
+  readonly behindGateway?: boolean;
   readonly port: number;
   /** Max request body size for the MCP endpoint, e.g. "1mb". */
   readonly bodyLimit: string;
@@ -132,6 +133,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     vaultRoot,
     token,
     bindHost,
+    behindGateway: bool(env.MCP_BEHIND_GATEWAY, false),
     port,
     bodyLimit,
     rateLimit,

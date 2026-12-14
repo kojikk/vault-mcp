@@ -1,4 +1,8 @@
 node_modules
+.codegraph
+docs
+deploy
+compose*.yml
 dist
 .git
 .github

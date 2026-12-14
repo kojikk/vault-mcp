@@ -1,3 +1,4 @@
+import { VaultPaths } from "../paths.js";
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -45,11 +46,10 @@ export interface SemanticLoad {
 }
 
 export function loadSemantic(vaultRoot: string): SemanticLoad {
-  const abs = path.join(vaultRoot, EDGES_FILE);
-  if (!existsSync(abs)) return { edges: [], skipped: 0 };
+  if (!existsSync(path.join(vaultRoot, EDGES_FILE))) return { edges: [], skipped: 0 };
   let body: string;
   try {
-    body = readFileSync(abs, "utf8");
+    body = readFileSync(new VaultPaths(vaultRoot).resolveExisting(EDGES_FILE), "utf8");
   } catch {
     return { edges: [], skipped: 0 };
   }
@@ -172,6 +172,8 @@ export interface CodeNamespaceMeta {
   mtimeMs: number;
 }
 export interface CodeNamespaceLoad extends CodeNamespaceMeta {
+  ino: number;
+  size: number;
   nodeRows: CodeNodeRow[];
   edgeRows: CodeEdgeRow[];
 }
@@ -179,16 +181,16 @@ export interface CodeNamespaceLoad extends CodeNamespaceMeta {
 /** Parse one namespace .jsonl into rows + meta. Malformed lines are skipped, never fatal. */
 export function loadCodeNamespace(vaultRoot: string, project: string): CodeNamespaceLoad | null {
   const rel = codeNsRel(project);
-  const abs = path.join(vaultRoot, rel);
-  if (!existsSync(abs)) return null;
-  let mtimeMs = 0;
+  let abs: string;
+  try { abs = new VaultPaths(vaultRoot).resolveExisting(rel); } catch { return null; }
+  let mtimeMs = 0, ino = 0, size = 0;
   try {
     const st = statSync(abs);
     if (!st.isFile()) return null;
     if (st.size > MAX_CODE_BYTES) {
       throw new CoreError("INVALID_NAME", `code namespace ${project} exceeds its size cap`);
     }
-    mtimeMs = st.mtimeMs;
+    ({ mtimeMs, ino, size } = st);
   } catch (err) {
     if (err instanceof CoreError) throw err;
     return null;
@@ -236,7 +238,7 @@ export function loadCodeNamespace(vaultRoot: string, project: string): CodeNames
   }
   base.nodes = nodeRows.length;
   base.edges = edgeRows.length;
-  return { ...base, nodeRows, edgeRows };
+  return { ...base, ino, size, nodeRows, edgeRows };
 }
 
 /** Light scan of the code-namespace directory: per-project counts + freshness, no graph build. */
@@ -257,7 +259,7 @@ export function listCodeNamespaces(vaultRoot: string): CodeNamespaceMeta[] {
     try {
       const load = loadCodeNamespace(vaultRoot, project);
       if (load) {
-        const { nodeRows: _n, edgeRows: _e, ...meta } = load;
+        const { nodeRows: _n, edgeRows: _e, ino: _ino, size: _size, ...meta } = load;
         out.push(meta);
       }
     } catch {

@@ -50,7 +50,7 @@ export function splitIdentifier(s: string): string[] {
 }
 
 /** Tokens a node is findable by: label, aliases, and its path segments for note/org nodes. */
-function nodeTokens(node: GraphNode, code: boolean): string[] {
+export function nodeTokens(node: GraphNode, code: boolean): string[] {
   if (code) {
     // Code nodes: match on the symbol name, its identifier sub-words, and the file path.
     const parts = [node.label, node.id, ...(node.file ? [node.file] : []), ...(node.sig ? [node.sig] : [])];

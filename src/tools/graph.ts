@@ -360,10 +360,6 @@ export function registerGraphTools(server: McpServer, ctx: ToolContext, ledger: 
     },
     async (args) => {
       try {
-        if (args.idempotency_key) {
-          const prev = ledger.get(args.idempotency_key);
-          if (prev) return textResult(`(idempotent replay — not re-applied) ${prev}`);
-        }
         // Bridge guard: a "code:" endpoint must be a well-formed reference, and an edge may
         // bridge knowledge↔code but never code↔code (those edges belong to the AST snapshot,
         // not the hand-curated semantic store). Validate before any write.
@@ -384,26 +380,29 @@ export function registerGraphTools(server: McpServer, ctx: ToolContext, ledger: 
           }
         }
 
-        const created = new Date().toISOString().slice(0, 10);
-        const edges = args.edges.map((e) => SemanticEdgeSchema.parse({ ...e, created }));
-        const summary = await appendSemantic(ctx.core, edges);
-        index.invalidate();
+        const payload = args.edges.map(({ src, tgt, relation, confidence = "extracted", source_note }) =>
+          ({ src, tgt, relation, confidence, source_note }));
+        const result = await ledger.run("graph_upsert", args.idempotency_key, payload, async () => {
+          const created = new Date().toISOString().slice(0, 10);
+          const edges = args.edges.map((e) => SemanticEdgeSchema.parse({ ...e, created }));
+          const summary = await appendSemantic(ctx.core, edges);
+          index.invalidate();
 
-        // Resolution report: tell the brain which endpoints landed on pages and which
-        // became bare concepts (entity-page candidates) — actionable, not just "ok".
-        const graph = index.get();
-        const concepts = new Set<string>();
-        for (const e of edges) {
-          for (const raw of [e.src, e.tgt]) {
-            const id = resolveNodeArg(graph, raw);
-            if (id !== null && graph.nodes.get(id)?.kind === "concept") concepts.add(sanitize(raw, 60));
+          // Resolution report: tell the brain which endpoints landed on pages and which
+          // became bare concepts (entity-page candidates) — actionable, not just "ok".
+          const graph = index.get();
+          const concepts = new Set<string>();
+          for (const e of edges) {
+            for (const raw of [e.src, e.tgt]) {
+              const id = resolveNodeArg(graph, raw);
+              if (id !== null && graph.nodes.get(id)?.kind === "concept") concepts.add(sanitize(raw, 60));
+            }
           }
-        }
-        const note = concepts.size
-          ? `\nКонцепты без страниц (кандидаты на entity page): ${[...concepts].join(", ")}`
-          : "";
-        const result = `${summary}${note}`;
-        if (args.idempotency_key) ledger.record(args.idempotency_key, result);
+          const note = concepts.size
+            ? `\nКонцепты без страниц (кандидаты на entity page): ${[...concepts].join(", ")}`
+            : "";
+          return summary + note;
+        });
         return textResult(result);
       } catch (err) {
         return mapError(err, log, "graph_upsert");

@@ -489,7 +489,7 @@ function main() {
   const relFile = `_system/graph/code/${args.project}.jsonl`;
   const absFile = path.join(vault, relFile);
   mkdirSync(path.dirname(absFile), { recursive: true });
-  const tmp = `${absFile}.tmp`;
+  const tmp = absFile + ".tmp-" + process.pid;
   writeFileSync(tmp, jsonl, "utf8");
   renameSync(tmp, absFile); // atomic replace — readers never see a half-written snapshot
 
